@@ -4242,6 +4242,19 @@ impl Kernel {
     }
 
     pub fn call(&mut self, method: &str, args: Value) -> Result<Value, String> {
+        self.call_with_budget(method, args, REQUEST_TIMEOUT)
+    }
+
+    /// 带预算的一发（主干 `SearchRpcBudgetMs` = 5s 的分叉对位，`MW:14432`）：检索是
+    /// `openAt=first-search` —— 冷索引的第一发要现建索引（分钟级），吃默认
+    /// `REQUEST_TIMEOUT`(120s) 就是「下拉永远空」；预算耗尽返回 `Err`，壳侧静默回落
+    /// 本地标题匹配（下拉立刻有行），索引由启动预热建好后一发亚秒级返回。
+    pub fn call_with_budget(
+        &mut self,
+        method: &str,
+        args: Value,
+        budget: Duration,
+    ) -> Result<Value, String> {
         self.next_id += 1;
         let envelope = json!({
             "type": "client-request",
@@ -4249,12 +4262,13 @@ impl Kernel {
             "method": method,
             "payload": { "args": args },
         });
-        let (status, _, body) = http(
+        let (status, _, body) = http_with_timeout(
             &self.ep,
             "POST",
             &format!("/api/{method}"),
             Some(envelope.to_string().as_str()),
             self.cookie.as_deref(),
+            budget,
         )?;
         if status >= 400 {
             return Err(format!(

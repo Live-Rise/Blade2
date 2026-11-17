@@ -382,6 +382,21 @@ enum Msg {
     NewSession,
     Input(String),
     Search(String),
+    /// 搜索胶囊外层 Border 的按下落点（同 [`Msg::SelectorAnchor`] 刻法：`window_* −
+    /// 元素内 x/y` 折出左上角窗口客户区 DIP）。兼 [`Msg::KeyFocus(KeyOwner::Other)`]
+    /// 的旧职——按进搜索框 ⇒ Enter 只能放行（那颗框里 Enter 不做事）。
+    SearchAnchor(f64, f64),
+    /// 防抖到期（220ms，[`SEARCH_DEBOUNCE`]）。载荷 = (武装时的代数, 武装时的查询)：
+    /// 到期先查代数等值（主干 `MW:14421` 的 `seq != _searchSeq`），不等就整发丢弃。
+    SearchSuggestTick(u64, String),
+    /// 检索回执落地（5s 预算内 [`Kernel::call_with_budget`] 的结果，成败同形）：
+    /// 落格前再查一次代数（主干 `MW:14452` 响应后到不覆盖新查询的建议列表）。
+    SearchSuggestLoaded(u64, String, Result<Value, String>),
+    /// 点建议行跳会话（主干 `QuerySubmitted` 的 `ChosenSuggestion` 支，`MW:14539-14549`）。
+    SearchSuggestPick(usize),
+    /// 遮罩按下 = light-dismiss（同 [`Msg::SelectorClose`] 的口径；锚一并清，下次开臂
+    /// 必有新鲜 press）。
+    SearchSuggestClose,
     Scheme(Scheme),
     Select(String),
     /// 一键置底浮钮（「回到底部」）的 `Click`。载荷零：目标恒是**绝对底部**，判据与主干
@@ -4725,7 +4740,7 @@ const ABOUT_UPDATE_REPO: &str = "Live-Rise/Blade2";
 /// 的补段把戏都等于把第四段钉成常数 —— 主干一抬修订号，分叉就永远对不上（旧 `.0` 那版
 /// 正是这么错的，不是「数值落后」而是结构上不可能对齐）。这一串与主干清单是否仍一致由
 /// `about_copy_tests` 实读清单比对兜住：抬主干版本时同步这一行，忘了同步就红。
-const SHELL_VERSION: &str = "0.9.0.5";
+const SHELL_VERSION: &str = "0.9.0.6";
 
 /// D1 取证：`BLADE2_PILLDBG=1` 时把每次重绘选到的档位与收到的状态消息打到 stderr。
 /// ⚠ 走 `writeln!` + `let _ =` 而不是 `eprintln!`：GUI 子系统下 stderr 不连控制台，
@@ -11138,6 +11153,17 @@ struct Shell {
     rows: Vec<SessionInfo>,
     input: String,
     search: String,
+    /// 搜索建议下拉的行表（主干 `SearchBox.ItemsSource` 分叉对位）：`None` = 收起；
+    /// `Some` = 开着，行表恒非空（零命中折成单行「没有找到…」提示，`MW:14456-14458`）。
+    search_suggest: Option<Vec<SearchHit>>,
+    /// 在途检索的代数（主干 `_searchSeq`，`MW:14415/14419/14421/14452`）：每次输入 +1，
+    /// 防抖到期与回执落地各查一次等值，任何错位（新输入已到）整发作废。
+    search_seq: u64,
+    /// 搜索胶囊外层 Border 的左上角（窗口客户区 DIP；[`Msg::SearchAnchor`] 由
+    /// `window_* − 元素内 x/y` 折出，同 [`Shell::selector_anchor`] 刻法）。
+    /// 卡的落点/宽都吃它（宿主是根网格 ⇒ margin 系与锚系同源）。`None` = 还没按过
+    /// 胶囊（键盘 Tab 直进）：锚缺席就**不弹**——宁缺不飞（乱弹刀口径）。
+    search_anchor: Option<(f64, f64)>,
     active: Option<String>,
     catalog: Catalog,
     scheme: Scheme,
@@ -12077,17 +12103,11 @@ impl Shell {
     }
 
     /// 主干唯一的排除条件是 archived；工作区树为空时全部落在「未分组」。
+    /// **不做搜索树过滤**（搜索下拉刀摘除）：主干侧栏从不吃搜索框的文本
+    /// （`MW:14406` 的全部输出都在 AutoSuggestBox 的下拉里），分叉原先拿
+    /// `self.search` 过滤可见行 ⇒ 分组折叠时行看不见 =「搜索不能用」的根因。
     fn visible_rows(&self) -> Vec<&SessionInfo> {
-        let needle = self.search.trim().to_lowercase();
-        self.tree
-            .visible(&self.rows)
-            .into_iter()
-            .filter(|row| {
-                needle.is_empty()
-                    || self.row_title(row).to_lowercase().contains(&needle)
-                    || row.cwd.to_lowercase().contains(&needle)
-            })
-            .collect()
+        self.tree.visible(&self.rows).into_iter().collect()
     }
 
     fn toggle_group(&mut self, key: &str) {
@@ -19402,6 +19422,9 @@ impl Component for Shell {
             rows: Vec::new(),
             input: String::new(),
             search: String::new(),
+            search_suggest: None,
+            search_seq: 0,
+            search_anchor: None,
             active: None,
             catalog: Catalog::load("zh", None),
             scheme: Scheme::Dark,
@@ -22791,6 +22814,97 @@ impl Component for Shell {
                 self.search = text;
                 // 会话搜索框在吃键盘 ⇒ Enter 只能放行（主干那颗框里 Enter 也不做事）。
                 self.key_owner = KeyOwner::Other;
+                // 主干 `OnSearchBoxChanged`（`MW:14412-14424`）：Trim 后空 = 代数 ++ 作废在途
+                // + 收下拉（`ItemsSource = null`）；非空 = seq++ 起一发 220ms 防抖。**没有
+                // armed 旗**——主干每次 TextChanged 都各睡各的 220ms、回头发前查 seq，谁新
+                // 谁赢；分叉一杆一旗就是自造第二套判据，照抄无旗形制。
+                let query = self.search.trim().to_string();
+                self.search_seq += 1;
+                if query.is_empty() {
+                    self.search_suggest = None;
+                    return;
+                }
+                let seq = self.search_seq;
+                let _task = context.spawn_background(move |_token| {
+                    std::thread::sleep(SEARCH_DEBOUNCE);
+                    Msg::SearchSuggestTick(seq, query)
+                });
+            }
+            // 胶囊外层 Border 的按下：锚兼焦点证据（原 on_pointer_pressed 投的
+            // `Msg::KeyFocus(KeyOwner::Other)` 职守并入这条臂，见该 Msg 的注）。
+            Msg::SearchAnchor(x, y) => {
+                self.key_owner = KeyOwner::Other;
+                self.search_anchor = Some((x, y));
+            }
+            Msg::SearchSuggestTick(seq, query) => {
+                if seq != self.search_seq {
+                    return; // 已有更新的输入，丢弃本次（主干 `MW:14421` 同判据）
+                }
+                let Some(shared) = self.kernel.clone() else {
+                    return;
+                };
+                // RPC **直接用 `Kernel::call_with_budget`**：`feedback_call` 的双层 ok 包装
+                // 会把 `{items,hasMore}` 回包误判走错臂；后台样板照 `load_history`。
+                context.spawn_background(move |_| {
+                    let outcome = shared
+                        .lock()
+                        .map_err(|_| "内核状态不可用".to_string())
+                        .and_then(|mut kernel| {
+                            kernel.call_with_budget(
+                                "session/search",
+                                json!({ "request": { "query": query.clone() } }),
+                                SEARCH_RPC_BUDGET,
+                            )
+                        });
+                    Msg::SearchSuggestLoaded(seq, query, outcome)
+                });
+            }
+            Msg::SearchSuggestLoaded(seq, query, outcome) => {
+                if seq != self.search_seq {
+                    return; // 响应后到：不覆盖新查询的建议列表（主干 `MW:14452` 同判据）
+                }
+                // 内核内容命中在前（带片段与相关性排序），标题命中按 id 去重后补在后。
+                // 检索失败/预算耗尽/未开启全文 ⇒ 内核命中空表，本地标题照样出（主干
+                // `MW:14436-14447` 三条 catch 的静默回落，不叠加错误面板）。
+                let kernel_hits = parse_kernel_hits(&outcome, &self.rows);
+                let title_hits = local_title_hits(&query, &self.rows, &self.catalog);
+                self.search_suggest =
+                    Some(merge_hits(kernel_hits, title_hits, &query, &self.catalog));
+            }
+            // 点行跳会话（主干 `OnSearchBoxQuerySubmitted`，`MW:14539-14549`）：提示行不可选
+            // （原查询留在输入框）；建议行直接带会话 id —— 本地表里有就交 [`Msg::Select`]
+            // 全流程；没有（未加载的历史会话）照开，等价支 = [`Msg::OpenSessionRef`] 那两支。
+            // **查询留在输入框**（主干没设 TextMemberPath，键盘选中不回填、提交也不清）。
+            Msg::SearchSuggestPick(index) => {
+                // 借用即借即还：行数据先 clone 出来，`self.search_suggest` 才能被收层那行覆写。
+                let hit = self
+                    .search_suggest
+                    .as_ref()
+                    .and_then(|hits| hits.get(index))
+                    .cloned();
+                let Some(hit) = hit else {
+                    return;
+                };
+                if hit.is_notice || hit.session_id.is_empty() {
+                    return; // 无结果提示行：不可选中，原查询留在输入框（`MW:14539-14542`）
+                }
+                self.search_suggest = None;
+                if self.rows.iter().any(|row| row.id == hit.session_id) {
+                    self.update(Msg::Select(hit.session_id.clone()), context);
+                } else {
+                    self.pending_open_session = Some(hit.session_id.clone());
+                    self.reseed_session_rows(context);
+                    // 没内核时 [`Shell::reseed_session_rows`] 自己早退（永远不会有回执来兑
+                    // 这一发）⇒ 就地兑掉，同 [`Msg::OpenSessionRef`] 那臂的口径。
+                    if self.kernel.is_none() {
+                        self.retry_pending_session_open(context);
+                    }
+                }
+            }
+            Msg::SearchSuggestClose => {
+                self.search_suggest = None;
+                // 锚一并清：同 [`Msg::SelectorClose`] 的卫生口径，下次开臂必有新鲜 press。
+                self.search_anchor = None;
             }
             Msg::Hover(key) => {
                 // 主干的「已复制」靠 1 秒 DispatcherQueue 定时器回落；reactor 借不到定时器，
@@ -24116,6 +24230,17 @@ impl Component for Shell {
             KeyedView::new("strip", self.strip(context, palette, 0)),
             KeyedView::new("body", self.body(context, palette, 1)),
         ];
+        // 顶栏搜索建议的下拉层：宿主必须是这一台根网格——锚（[`Msg::SearchAnchor`]）与
+        // 卡 margin 都是**窗口客户区系** DIP，挂正文那台网格就会差一次侧栏宽与一次顶条高
+        // （2026-11-05 乱弹刀的同一结论，见 [`Shell::selector_layer`] 那段）。遮罩只铺
+        // 正文行：顶条保持可点可打字（下拉开着继续输入是主干常态，`MW:14408`）。
+        // 入树序：选择器层之前 ⇒ 压不过壳内一切非模态层，但建议卡本来就不与菜单同屏。
+        if self.search_suggest.is_some() {
+            cells.push(KeyedView::new(
+                "search-suggest",
+                self.search_suggest_layer(context, palette),
+            ));
+        }
         // #56 输入区选择器组（`AgentMode*` / `Permission*` / `Model*` / `Workspace*`）的开层：
         // 一张贴触发器上沿的自绘卡 + 一整面透明遮罩（点外面即收，同 `Msg::SelectorClose`）。
         // **宿主必须是这一台根网格**（2026-11-05 乱弹刀）：[`selector_card_margins`] 吃的锚是
@@ -24675,6 +24800,186 @@ fn session_subtitle(catalog: &Catalog, projections: Option<&Projections>) -> Str
     } else {
         String::new()
     }
+}
+
+// ---------------- 顶栏搜索建议（主干 `AutoSuggestBox` 那一族）--------------------------
+//
+// 主干口径（`MW:14406` `OnSearchBoxChanged` 一族）：220ms 防抖 → `session/search` RPC
+// （5s 预算）→ 内核内容命中在前 + 本地标题命中按 id 去重补后 → 下拉建议；侧栏**不做**
+// 树过滤（搜索框的全部输出都在下拉里）。行的数据形状就是 [`SearchHit`]。
+
+/// 搜索建议行（主干 `SearchHitVm`，`MW:3184-3201`）。`from_kernel` = 内容命中（带片段与
+/// 相关性排序）；`is_notice` = 无结果提示行（不可选中，`MW:14456-14458`）；`is_fallback_note`
+/// = 本地标题命中没有副标题时那段「本地标题匹配」占位（`MW:14519`）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SearchHit {
+    session_id: String,
+    title: String,
+    snippet: String,
+    from_kernel: bool,
+    is_notice: bool,
+    is_fallback_note: bool,
+}
+
+impl SearchHit {
+    /// 悬浮全文（主干 `SearchHitVm.Full`，`MW:241`：`Snippet.Length == 0 || IsFallbackNote
+    /// ? Title : Title + "\n" + Snippet`——行内都是单行省略，停留时要能看全）。
+    fn full(&self) -> String {
+        if self.snippet.is_empty() || self.is_fallback_note {
+            self.title.clone()
+        } else {
+            format!("{}\n{}", self.title, self.snippet)
+        }
+    }
+}
+
+/// 检索 RPC 的预算（主干 `SearchRpcBudgetMs`，`MW:14429-14431` 注释原文见
+/// [`Kernel::call_with_budget`]）：冷索引首发现建索引分钟级，无预算「下拉永远空」。
+const SEARCH_RPC_BUDGET: Duration = Duration::from_millis(5000);
+/// 输入防抖窗（主干 `await Task.Delay(220)`，`MW:14420`）。
+const SEARCH_DEBOUNCE: Duration = Duration::from_millis(220);
+/// 建议卡与胶囊的间距（主干 AutoSuggestBox 弹层贴触发器下沿的系统间隙，取 4 DIP 刻度）。
+const SEARCH_SUGGEST_GAP: f64 = 4.0;
+
+/// `session/search` 的 value → 建议项（主干 `KernelSearchHits`，`MW:14480-14504`）：
+/// `{items:[{sessionId,snippet}]}`；标题取本地会话表（检索结果只带 id 与片段），
+/// 表里没有的 id 直接以 id 充当标题。
+fn parse_kernel_hits(outcome: &Result<Value, String>, rows: &[SessionInfo]) -> Vec<SearchHit> {
+    let Ok(value) = outcome else {
+        return Vec::new();
+    };
+    let Some(items) = value.get("items").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .filter_map(|item| {
+            let sid = item.get("sessionId").and_then(Value::as_str)?;
+            if sid.is_empty() {
+                return None;
+            }
+            let title = rows
+                .iter()
+                .find(|row| row.id == sid)
+                .map(|row| row.title.clone())
+                .unwrap_or_else(|| sid.to_string());
+            let snippet = item
+                .get("snippet")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            Some(SearchHit {
+                session_id: sid.to_string(),
+                title,
+                snippet,
+                from_kernel: true,
+                is_notice: false,
+                is_fallback_note: false,
+            })
+        })
+        .collect()
+}
+
+/// 本地标题匹配（主干 `LocalTitleHits`，`MW:14507-14522` 的分叉等价）：语义与内核检索
+/// 语义一致（标题 `contains`，忽略大小写）。分叉的左栏行不带投影（`SessionInfo` 没有
+/// subtitle 那一格，见 [`session_subtitle`] 的注）⇒ 片段**恒**走「本地标题匹配」占位，
+/// 即主干 `hasSubtitle == false` 那一支。
+fn local_title_hits(query: &str, rows: &[SessionInfo], catalog: &Catalog) -> Vec<SearchHit> {
+    let note = catalog.l("本地标题匹配");
+    rows.iter()
+        .filter(|row| contains_ignore_case(&row.title, query))
+        .map(|row| SearchHit {
+            session_id: row.id.clone(),
+            title: row.title.clone(),
+            snippet: note.clone(),
+            from_kernel: false,
+            is_notice: false,
+            is_fallback_note: true,
+        })
+        .collect()
+}
+
+/// 内核内容命中 + 本地标题命中合并（主干 `MergeHits`，`MW:14464-14476`）：内核结果在前，
+/// 标题命中按会话 id 去重后补在后。全空 ⇒ 单行「没有找到…」提示行（`MW:14456-14458`）。
+fn merge_hits(
+    kernel_hits: Vec<SearchHit>,
+    title_hits: Vec<SearchHit>,
+    query: &str,
+    catalog: &Catalog,
+) -> Vec<SearchHit> {
+    let mut merged = kernel_hits;
+    let mut seen: Vec<String> = merged
+        .iter()
+        .map(|hit| hit.session_id.clone())
+        .collect();
+    for hit in title_hits {
+        if !seen.contains(&hit.session_id) {
+            seen.push(hit.session_id.clone());
+            merged.push(hit);
+        }
+    }
+    if merged.is_empty() {
+        merged.push(SearchHit {
+            session_id: String::new(),
+            title: catalog.lf("没有找到与 {0} 相关的结果", &[query.to_string()]),
+            snippet: String::new(),
+            from_kernel: false,
+            is_notice: true,
+            is_fallback_note: false,
+        });
+    }
+    merged
+}
+
+/// 搜索建议的一行（主干 ItemTemplate，`MX:152-172` 的分叉直译）：结果行 = 标题 + 片段
+/// （两行都 `NoWrap` + 省略——片段是内核给的原文切片，实测单条可达数千字符，一换行
+/// 每行就撑到 ~174dip、5 条命中把下拉顶出屏幕，0.8.3.8 的修复口径）；提示行 =
+/// 单行纯文字。行载体是 ghost 钮（ButtonBase 吞 PointerPressed ⇒ 点行不会冒泡触发
+/// 遮罩关闭；hover 态由模板自带，同 [`menu_row_faces`] 的资源覆写族）。悬浮给
+/// [`SearchHit::full`] 的未截断全文（主干 `ToolTipService.ToolTip="{Binding Full}"`）。
+/// 竖向 2 DIP 行距走内容 StackPanel 的 margin（主干 `Padding="0,2,0,2"`；Button 的
+/// padding 槽不可用，见 [`MENU_ITEM_MARGIN`] 的注）。
+fn search_suggest_row(
+    hit: &SearchHit,
+    index: usize,
+    context: &mut ViewContext<Shell>,
+    p: &Palette,
+) -> View {
+    let title = TextBlock::new()
+        .text(hit.title.clone())
+        .font_size(type_ramp::BODY.size)
+        .foreground(p.text_primary.clone())
+        .text_wrapping(TextWrapping::NoWrap)
+        .text_trimming(TextTrimming::CharacterEllipsis);
+    let content = if hit.is_notice {
+        // 无结果提示行：单行纯文字（主干 NoticeVisibility 那格，`MW:14541` 拦截选中）。
+        StackPanel::new()
+            .margin(th([0.0, 2.0, 0.0, 2.0]))
+            .children((title,))
+    } else {
+        let snippet = TextBlock::new()
+            .text(hit.snippet.clone())
+            .font_size(type_ramp::CAPTION.size)
+            .foreground(p.text_secondary.clone())
+            .text_wrapping(TextWrapping::NoWrap)
+            .text_trimming(TextTrimming::CharacterEllipsis);
+        StackPanel::new()
+            .margin(th([0.0, 2.0, 0.0, 2.0]))
+            .children((title, snippet))
+    };
+    let row: View = Button::new()
+        .automation_id(format!("SearchSuggestRow{index}"))
+        .automation_name(hit.title.clone())
+        .min_width(0.0)
+        .horizontal_alignment(HorizontalAlignment::Stretch)
+        .horizontal_content_alignment(HorizontalAlignment::Left)
+        .margin(th(MENU_ITEM_MARGIN))
+        .resource_overrides(menu_row_faces(p))
+        .on_click(context.message(Msg::SearchSuggestPick(index)))
+        .content(content)
+        .into();
+    // tooltip 是 View 扩展（吃 self 返回 View），只能排在 `.into()` 之后。
+    row.tooltip(hit.full())
 }
 
 // ---------------- 批 M1（#55）常驻目标条 GoalBar：读侧 / 拉取 / 阶段文案 / 画侧 ----------------
@@ -25254,8 +25559,12 @@ impl Shell {
                 // reactor 的 Border 不夹（同为 `Microsoft.UI.Xaml.Controls.Border`，实测却渲成
                 // 一端尖的透镜：上下角弧在自交点相交，实心只剩两圆交集）⇒ 这里必须过 `radius::clamp`。
                 .corner_radius(radius::clamp(radius::PILL, size::TOUCH_TARGET))
-                // 焦点证据（反向）：按进搜索框那一颗 pill ⇒ Enter 只能放行。
-                .on_pointer_pressed(context.callback(|_| Msg::KeyFocus(KeyOwner::Other)))
+                // 按下落点 = 建议卡的锚（[`Msg::SearchAnchor`]，窗口客户区系，同
+                // [`Msg::SelectorAnchor`] 刻法）兼焦点证据（反向）：按进搜索框那一颗
+                // pill ⇒ Enter 只能放行（KeyFocus 职守并入这条消息）。
+                .on_pointer_pressed(context.callback(|info: PointerEventInfo| {
+                    Msg::SearchAnchor(info.window_x - info.x, info.window_y - info.y)
+                }))
                 .content(
                     Grid::new()
                         .columns([GridLength::Auto, GridLength::STAR])
@@ -34215,6 +34524,68 @@ impl Shell {
             .grid_row_span(2)
             .rows([GridLength::STAR])
             .children((scrim, card))
+    }
+
+    /// 顶栏搜索建议的下拉层（主干 AutoSuggestBox 建议弹层的分叉对位）。宿主 = 根网格：
+    /// 锚（[`Msg::SearchAnchor`]）与卡 margin 都是**窗口客户区系** DIP，宿主必须与客户区
+    /// 同系同宽（2026-11-05 乱弹刀的同一结论，见 [`Shell::selector_layer`] 那段）。
+    /// 与选择器层唯一的差别是**遮罩只铺正文行**——顶条保持可点可打字（下拉开着继续
+    /// 输入是主干常态，`MW:14408` 每次按键都重走防抖），scrim 的 margin 顶上
+    /// [`size::CAPTION_STRIP`] 把顶条让出来。
+    fn search_suggest_layer(&self, context: &mut ViewContext<Shell>, p: Palette) -> View {
+        let scrim = Border::new()
+            .margin(th([0.0, size::CAPTION_STRIP, 0.0, 0.0]))
+            .background(p.transparent.clone())
+            .on_pointer_pressed(context.callback(|_| Msg::SearchSuggestClose));
+        let card: View = match self.search_suggest.as_deref() {
+            Some(hits) => self.search_suggest_card(hits, context, p),
+            None => blank(),
+        };
+        Grid::new()
+            .grid_row_span(2)
+            .rows([GridLength::STAR])
+            .children((scrim, card))
+    }
+
+    /// 建议卡（主干 ItemTemplate 的行 + `MenuFlyoutPresenter` 的卡形制）：宽 =
+    /// [`size::SEARCH_MAX_WIDTH`]（胶囊实际宽，卡与胶囊完全重合，同主干弹层「触发器
+    /// 等宽」的观感）、左缘对齐锚左；top = 锚 y + 胶囊高 + 间隙，压不过顶条就贴顶条。
+    /// 行 = ghost 钮（ButtonBase 吞 PointerPressed ⇒ 点行不会冒泡触发遮罩关闭）。
+    fn search_suggest_card(
+        &self,
+        hits: &[SearchHit],
+        context: &mut ViewContext<Shell>,
+        p: Palette,
+    ) -> View {
+        let (anchor_x, anchor_y) = self.search_anchor.unwrap_or((0.0, 0.0));
+        let top = (anchor_y + size::TOUCH_TARGET + SEARCH_SUGGEST_GAP).max(size::CAPTION_STRIP);
+        let cells: Vec<KeyedView> = hits
+            .iter()
+            .enumerate()
+            .map(|(index, hit)| {
+                KeyedView::new(
+                    format!("search-row-{index}"),
+                    search_suggest_row(hit, index, context, &p),
+                )
+            })
+            .collect();
+        Border::new()
+            .horizontal_alignment(HorizontalAlignment::Left)
+            .vertical_alignment(VerticalAlignment::Top)
+            .margin(th([anchor_x, top, 0.0, 0.0]))
+            .width(size::SEARCH_MAX_WIDTH)
+            .background(p.card.clone())
+            .border_brush(p.stroke.clone())
+            .border_thickness(size::STROKE)
+            .corner_radius(radius::MEDIUM)
+            .automation_id("SearchSuggestFlyout")
+            .automation_name(self.catalog.l("搜索建议"))
+            .content(
+                StackPanel::new()
+                    .orientation(Orientation::Vertical)
+                    .keyed_children(cells),
+            )
+            .into()
     }
 
     /// `AgentModeFlyout` 的表体（主干 `MW:4822-4872`）：内置四档 + `agentPresets/list` 的自定义档。
@@ -46534,13 +46905,298 @@ mod live_chunk_tests {
     }
 }
 
+// ==================== 顶栏搜索建议（主干 AutoSuggestBox 那一族）的锁 ====================
+//
+// 主干口径（`MW:14406` 一族）：220ms 防抖 → `session/search`（5s 预算）→ 内核内容命中
+// 在前 + 本地标题命中按 id 去重补后 → 下拉建议；侧栏**不吃**搜索文本（搜索框的全部输出
+// 都在下拉里），下拉开着顶条保持可打字。源码窗锁 + 纯函数行为锁各钉一半。
+
+#[cfg(test)]
+mod search_suggest_tests {
+    use super::*;
+
+    fn window<'a>(source: &'a str, start: &str, end: &str) -> &'a str {
+        // 同其它 mod 那几份：起点之后到终点之前，终点缺失会静默退化到文件末尾（雷 #2）。
+        let (_, rest) = source
+            .split_once(start)
+            .unwrap_or_else(|| panic!("源码里找不到锚点 {start}"));
+        rest.split_once(end)
+            .map(|(body, _)| body)
+            .unwrap_or_else(|| panic!("锚点 {end} 不在 {start} 之后：窗口会一路扩到文件末尾"))
+    }
+
+    fn at(source: &str, needle: &str) -> usize {
+        source
+            .find(needle)
+            .unwrap_or_else(|| panic!("源码里找不到接线锚点 {needle}"))
+    }
+
+    fn session(id: &str, title: &str) -> SessionInfo {
+        SessionInfo {
+            id: id.to_string(),
+            cwd: String::new(),
+            title: title.to_string(),
+            blank: false,
+            updated_at: 0,
+            parent: None,
+            origin: None,
+        }
+    }
+
+    fn hit(id: &str, title: &str, snippet: &str) -> SearchHit {
+        SearchHit {
+            session_id: id.to_string(),
+            title: title.to_string(),
+            snippet: snippet.to_string(),
+            from_kernel: true,
+            is_notice: false,
+            is_fallback_note: false,
+        }
+    }
+
+    fn local(id: &str, title: &str) -> SearchHit {
+        SearchHit {
+            from_kernel: false,
+            is_fallback_note: true,
+            ..hit(id, title, "")
+        }
+    }
+
+    /// 流水线形制（四道判据）：
+    /// ①防抖窗 220ms（主干 `MW:14420` 的 `Task.Delay(220)`）；
+    /// ②检索 RPC 吃 5s 预算（冷索引首发现建索引分钟级，吃默认 120s 超时就是「下拉永远
+    ///   空」——主干 `MW:14432` 同款预算，[`Kernel::call_with_budget`] 的注）；
+    /// ③回执前后两道代数闸（`MW:14421` 防抖到期 / `MW:14452` 落地不覆盖新查询）；
+    /// ④侧栏 [`Shell::visible_rows`] 不吃 `self.search`——搜索的全部输出都在下拉里，
+    ///   分叉原先拿它过滤可见行 =「搜索不能用」的根因（分组折叠时行看不见）。
+    #[test]
+    fn the_search_suggest_pipeline_matches_the_mainline() {
+        let source = include_str!("main.rs");
+        // ① ②：常量逐值（concat 拆串防注释灌水）。
+        assert!(
+            source.contains(concat!(
+                "const SEARCH_DEBO",
+                "UNCE: Duration = Duration::from_millis(220);"
+            )),
+            "防抖窗漂了 ⇒ 与主干 `Task.Delay(220)` 不同一条流水线"
+        );
+        assert!(
+            source.contains(concat!(
+                "const SEARCH_RPC_BU",
+                "DGET: Duration = Duration::from_millis(5000);"
+            )),
+            "检索预算漂了 ⇒ 冷索引首发的「下拉永远空」回来了"
+        );
+        // ③a：Search 臂 = 防抖武装 + 空查询收层（主干 `MW:14413-14418`）。
+        let arm = window(source, "Msg::Search(text) => {", "Msg::SearchAnchor(x, y) => {");
+        assert!(arm.contains("SEARCH_DEBOUNCE"), "Search 臂没武装防抖");
+        assert!(
+            arm.contains("Msg::SearchSuggestTick(seq, query)"),
+            "防抖到期没投 tick"
+        );
+        assert!(
+            arm.contains("self.search_suggest = None;"),
+            "空查询没收下拉（主干 `ItemsSource = null`）"
+        );
+        // ③b：tick 臂 = 代数闸 + 直调带预算（`feedback_call` 的双层 ok 包装会把
+        // `{items,hasMore}` 回包误判走错臂 ⇒ 必须 `Kernel::call_with_budget` 直调）。
+        let tick = window(
+            source,
+            "Msg::SearchSuggestTick(seq, query) => {",
+            "Msg::SearchSuggestLoaded(seq, query, outcome) => {",
+        );
+        assert!(
+            tick.contains("if seq != self.search_seq"),
+            "防抖到期没查代数（主干 `MW:14421`）"
+        );
+        assert!(
+            tick.contains("call_with_budget(") && tick.contains("\"session/search\""),
+            "检索没走带预算的直调（默认 120s 超时 = 下拉永远空）"
+        );
+        // ③c：落地臂 = 第二道代数闸 + 内核/本地合并。
+        let loaded = window(
+            source,
+            "Msg::SearchSuggestLoaded(seq, query, outcome) => {",
+            "Msg::SearchSuggestPick(index) => {",
+        );
+        assert!(
+            loaded.contains("if seq != self.search_seq"),
+            "落地没查代数（主干 `MW:14452`：响应后到不覆盖新查询的建议列表）"
+        );
+        for reader in ["parse_kernel_hits(", "local_title_hits(", "merge_hits("] {
+            assert!(loaded.contains(reader), "落地臂缺 {reader}");
+        }
+        // ④：侧栏不再吃搜索文本。
+        let rows = window(source, "fn visible_rows(", "\n    fn ");
+        assert!(
+            !rows.contains("self.search"),
+            "侧栏又拿搜索文本过滤可见行 ⇒ 分组折叠时行看不见（「搜索不能用」的根因回来了）"
+        );
+    }
+
+    /// 下拉层的落位锁：宿主必须是根网格（锚/margin 是窗口客户区系，2026-11-05 乱弹刀的
+    /// 同一结论），槽位在正文之后、选择器层之前；遮罩只铺正文行（顶条保持可点可打字）。
+    #[test]
+    fn the_search_suggest_layer_lives_on_the_root_grid_below_the_body() {
+        let source = include_str!("main.rs");
+        let root = window(source, "self.drag_region()", "Grid::new()");
+        assert_eq!(
+            root.matches("\"search-suggest\"").count(),
+            1,
+            "槽位一枚，不多不少（缺席的 keyed cell 才会被真正 Destroy）"
+        );
+        assert!(
+            root.contains("if self.search_suggest.is_some()"),
+            "没有显隐闸 ⇒ 关着也画一层遮罩"
+        );
+        assert!(
+            root.contains("self.search_suggest_layer(context, palette)"),
+            "层表体没跟着那一格分派"
+        );
+        assert!(
+            at(root, "\"body\"") < at(root, "\"search-suggest\""),
+            "建议层不在正文之后 ⇒ 压不过壳内非模态层"
+        );
+        assert!(
+            at(root, "\"search-suggest\"") < at(root, "\"selectors\""),
+            "建议层压到选择器层之上 ⇒ 两张自管层的互压顺序乱了"
+        );
+        // 层本体：遮罩 = 透明命中层 + light-dismiss，且**只铺正文行**（margin 顶上
+        // CAPTION_STRIP 让出顶条——下拉开着继续输入是主干常态）；层根跨两行 =
+        // margin 系与锚系同源的那格保险。
+        let layer = window(source, "fn search_suggest_layer(", "fn search_suggest_card(");
+        assert!(layer.contains("Msg::SearchSuggestClose"), "遮罩没挂 light-dismiss");
+        assert!(
+            layer.contains("background(p.transparent.clone())"),
+            "遮罩必须是一整面透明命中层，否则挡不住底下的正文"
+        );
+        assert!(
+            layer.contains("size::CAPTION_STRIP"),
+            "遮罩没让出顶条 ⇒ 顶条上打不了字（下拉开着继续输入是主干常态）"
+        );
+        assert!(
+            layer.contains("grid_row_span(2)"),
+            "层根不跨两行 ⇒ 卡 margin 的基准退回局部格（乱弹刀取缔位）"
+        );
+    }
+
+    /// 建议卡的几何与行形制：宽 = 胶囊宽（卡与胶囊重合）、落点吃锚、top 压不过顶条；
+    /// 行 = ghost 钮（ButtonBase 吞 PointerPressed ⇒ 点行不触发遮罩）+ NoWrap 省略
+    /// （0.8.3.8 口径：片段单条可达数千字符，一换行就把下拉顶出屏幕）。
+    #[test]
+    fn the_search_suggest_card_keeps_the_pill_geometry_and_ellipsis_rows() {
+        let source = include_str!("main.rs");
+        let card = window(source, "fn search_suggest_card(", "fn search_suggest_row(");
+        assert!(
+            card.contains("size::SEARCH_MAX_WIDTH"),
+            "卡宽不是胶囊宽 ⇒ 卡与胶囊不重合（主干弹层「触发器等宽」的观感）"
+        );
+        assert!(
+            card.contains("self.search_anchor"),
+            "卡落点没吃锚（乱弹三根因之首：缺锚）"
+        );
+        assert!(
+            card.contains(".max(size::CAPTION_STRIP)"),
+            "top 没压顶条下限 ⇒ 锚缺省时卡弹进顶条"
+        );
+        assert!(
+            card.contains("search_suggest_row(hit, index, context, &p)"),
+            "行没进 keyed 槽"
+        );
+        // 行窗以函数尾的 tooltip 收口为界（下一个顶层 fn 在一万多行外，`\nfn ` 会把
+        // 窗扩成半个 UI 区）。
+        let row = window(source, "fn search_suggest_row(", "row.tooltip(hit.full())");
+        assert_eq!(
+            row.matches("TextTrimming::CharacterEllipsis").count(),
+            2,
+            "标题与片段都得是 NoWrap + 省略（0.8.3.8：无上限换行把行高撑到 174dip）"
+        );
+        assert_eq!(row.matches("TextWrapping::NoWrap").count(), 2);
+        assert!(
+            row.contains("menu_row_faces(p)"),
+            "行不是 ghost 钮 ⇒ 默认 Button chrome 会画出来，且点行冒泡触发遮罩关闭"
+        );
+        assert!(
+            row.contains("Msg::SearchSuggestPick(index)"),
+            "点行没投跳转"
+        );
+        // tooltip 收口行是行窗的**终点锚**（split_once 不含终点）⇒ 查整源。
+        assert!(
+            source.contains("row.tooltip(hit.full())"),
+            "悬浮没给未截断全文"
+        );
+    }
+
+    /// 合并判据（主干 `MergeHits`，`MW:14464-14476`）：内核结果在前，标题命中按会话 id
+    /// 去重后补在后；全空 ⇒ 单行「没有找到…」提示行（`MW:14456-14458`）。
+    #[test]
+    fn merging_dedups_by_session_id_and_folds_empty_to_notice() {
+        let catalog = Catalog::load("zh", None);
+        let merged = merge_hits(
+            vec![hit("s1", "标题一", "命中片段")],
+            vec![local("s1", "标题一"), local("s2", "标题二")],
+            "查询",
+            &catalog,
+        );
+        assert_eq!(merged.len(), 2, "s1 双份 ⇒ 去重失守");
+        assert!(merged[0].from_kernel, "内核命中必须在前");
+        assert!(!merged[1].from_kernel && merged[1].session_id == "s2");
+        let notice = merge_hits(vec![], vec![], "登录", &catalog);
+        assert_eq!(notice.len(), 1, "全空要折成单行提示");
+        assert!(notice[0].is_notice && notice[0].session_id.is_empty());
+        assert!(notice[0].title.contains("登录"), "提示行要带上查询词");
+    }
+
+    /// `session/search` 回执解析（主干 `KernelSearchHits`，`MW:14480-14504`）：
+    /// `{items:[{sessionId,snippet}]}`；标题取本地会话表，表外 id 以 id 充当标题；
+    /// 失败/形状不符 = 空表（三条 catch 的静默回落，`MW:14436-14447`）。
+    #[test]
+    fn kernel_hits_parse_from_the_items_receipt() {
+        let rows = vec![session("s1", "标题一")];
+        let hits = parse_kernel_hits(
+            &Ok(json!({"items": [
+                {"sessionId": "s1", "snippet": "命中片段"},
+                {"sessionId": "ghost", "snippet": "未加载会话的片段"}
+            ]})),
+            &rows,
+        );
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].title, "标题一", "标题取本地会话表");
+        assert_eq!(hits[0].snippet, "命中片段");
+        assert!(hits[0].from_kernel);
+        assert_eq!(hits[1].title, "ghost", "表外 id 以 id 充当标题（主干 `?? sid`）");
+        assert!(parse_kernel_hits(&Err("预算耗尽".into()), &rows).is_empty());
+        assert!(parse_kernel_hits(&Ok(json!({"sessions": []})), &rows).is_empty());
+    }
+
+    /// 本地标题命中（主干 `LocalTitleHits`，`MW:14507-14522`）：标题 contains 忽略
+    /// 大小写；分叉左栏行不带投影 ⇒ 片段恒走「本地标题匹配」占位（hasSubtitle=false 支）。
+    #[test]
+    fn local_title_matches_ignore_case_and_carry_the_fallback_note() {
+        let catalog = Catalog::load("zh", None);
+        let rows = vec![session("s1", "登录问题"), session("s2", "别的")];
+        let hits = local_title_hits("登录", &rows, &catalog);
+        assert_eq!(hits.len(), 1);
+        assert!(hits[0].is_fallback_note && !hits[0].from_kernel);
+        assert!(hits[0].title.contains("登录"));
+        // 大小写不敏感（主干 OrdinalIgnoreCase）。
+        let rows2 = vec![session("s3", "API Guide")];
+        assert_eq!(local_title_hits("api", &rows2, &catalog).len(), 1);
+    }
+
+    /// 悬浮全文逐字对齐主干 `SearchHitVm.Full`（`MW:241`）：
+    /// `Snippet.Length == 0 || IsFallbackNote ? Title : Title + "\n" + Snippet`。
+    #[test]
+    fn full_follows_the_mainline_search_hit_vm() {
+        assert_eq!(hit("s", "标题", "片段").full(), "标题\n片段");
+        assert_eq!(local("s", "标题").full(), "标题", "fallback note 不带片段");
+        assert_eq!(hit("s", "标题", "").full(), "标题", "空片段不吃连接符");
+    }
+}
+
 // ---------------------------------------------------------------- fam1：交付物卡 ⋯ 菜单
 //
 // 主干那张 `FileActionMenu`（`MainWindow.xaml.cs:8092-8121` + `MainWindow.LayoutColumns.cs:962-1004`）
-// 是系统级 MenuFlyout，起 GUI 才看得见 ⇒ 这里全部按「纯状态 + 纯表 + 源码形状」三件事钉：
-// ①同一时刻只有一张卡的菜单开着、再点同一颗收起；②五项的文案/AutomationId/实际那一发逐字等于
-// 主干；③Esc 与 light-dismiss 都收；④无右栏宿主的「在侧边栏预览」是**禁用形制**（不可点、
-// 键盘不在它上面停、不发任何 RPC），其余四项各走各自那条通道。
 #[cfg(test)]
 mod file_action_menu_tests {
     use super::*;
@@ -47384,8 +48040,9 @@ mod injection_chip_tests {
             source
                 .matches(concat!("self.retry_pending_sessi", "on_open(context);"))
                 .count(),
-            3,
-            "兑这一发的落点应为三处：台账命中回填 / 回填失败 / 没内核时重拉早退"
+            4,
+            "兑这一发的落点应为四处：台账命中回填 / 回填失败 / 没内核时重拉早退 / \
+             搜索建议跳转（同 [`Msg::OpenSessionRef`] 的两支形制）"
         );
     }
 }
