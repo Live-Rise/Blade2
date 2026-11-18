@@ -22889,6 +22889,9 @@ impl Component for Shell {
                     return; // 无结果提示行：不可选中，原查询留在输入框（`MW:14539-14542`）
                 }
                 self.search_suggest = None;
+                // 锚一并清（同 [`Msg::SearchSuggestClose`] 卫生口径）：留着旧锚的话，
+                // 接着键盘改字（无 press）回执落地会把卡弹到**上一次**的位置。
+                self.search_anchor = None;
                 if self.rows.iter().any(|row| row.id == hit.session_id) {
                     self.update(Msg::Select(hit.session_id.clone()), context);
                 } else {
@@ -24235,7 +24238,9 @@ impl Component for Shell {
         // （2026-11-05 乱弹刀的同一结论，见 [`Shell::selector_layer`] 那段）。遮罩只铺
         // 正文行：顶条保持可点可打字（下拉开着继续输入是主干常态，`MW:14408`）。
         // 入树序：选择器层之前 ⇒ 压不过壳内一切非模态层，但建议卡本来就不与菜单同屏。
-        if self.search_suggest.is_some() {
+        // 锚缺席（键盘 Tab 直进、没按过胶囊）**不弹**——卡会落回 (0, 顶条) 压在侧栏上
+        //（宁缺不飞，乱弹刀口径）；真开臂必有新鲜 press 先记锚。
+        if self.search_suggest.is_some() && self.search_anchor.is_some() {
             cells.push(KeyedView::new(
                 "search-suggest",
                 self.search_suggest_layer(context, palette),
