@@ -4,6 +4,18 @@ Generated when `@deepseek-ai/dsh` is packed. A `v<T>` section lists what to chan
 
 打包 `@deepseek-ai/dsh` 时生成。`v<T>` 一节列出从 vT 版本升级到其下一个版本时需要做的修改；vT 是升级前的版本，不是目标版本。路径相对于本文件。
 
+## v0.2.2-rc.4
+
+| Item | Summary | 摘要 | English | 中文 |
+| --- | --- | --- | --- | --- |
+| Search on DeepSeek models defaults to legacy Messages search | The shipped composition no longer fixes a search provider, so web search in a conversation on a DeepSeek model runs legacy Messages search instead of the DeepSeek Search API. | 交付的组合不再固定搜索提供方，因此使用 DeepSeek 模型的会话中，网页搜索改用旧版 Messages 搜索而不是 DeepSeek Search API。 | [v0.2.2-rc.4/web-search-deepseek-model-default/guide.md](v0.2.2-rc.4/web-search-deepseek-model-default/guide.md) | [v0.2.2-rc.4/web-search-deepseek-model-default/guide.zh.md](v0.2.2-rc.4/web-search-deepseek-model-default/guide.zh.md) |
+
+## v0.2.2-rc.3
+
+| Item | Summary | 摘要 | English | 中文 |
+| --- | --- | --- | --- | --- |
+| DeepSeek content refusal error code | The DeepSeek streamed content refusal code changes from MALFORMED_RESPONSE to CONTENT_REFUSED. | DeepSeek 流式内容拒答的错误码从 MALFORMED_RESPONSE 改为 CONTENT_REFUSED。 | [v0.2.2-rc.3/deepseek-refusal-code/guide.md](v0.2.2-rc.3/deepseek-refusal-code/guide.md) | [v0.2.2-rc.3/deepseek-refusal-code/guide.zh.md](v0.2.2-rc.3/deepseek-refusal-code/guide.zh.md) |
+
 ## v0.2.2-rc.1
 
 | Item | Summary | 摘要 | English | 中文 |

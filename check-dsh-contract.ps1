@@ -10,7 +10,9 @@
 #      - 会话列表: [role="treeitem"] + 内部 [class*="title"] / [class*="time"]（dsh-client-ui-workspace 插件）
 #      - 侧边栏切换: button[aria-label="打开侧边栏"/"收起侧边栏"]（dsh-client-ui-sidebar 插件 locale key toggle.open/toggle.collapse）
 #      - 新建会话: button aria-label 含 "新建会话"（sidebar 插件 session.new.label；workspace 插件 actions.newSession.aria 是 "在"{name}"中新建会话" 模板）
-#      - 设置 modal: [class*="VOzbGW_overlay"] / [class*="VOzbGW_close"]（dsh-client-ui-settings-general 插件）
+#      - 设置 modal: [class*="VOzbGW_overlay"] / [class*="VOzbGW_close"]（dsh-client-ui-settings-general 插件；
+#        0.2.2-rc.5 起设置入口不再常挂加载态 DOM——移入 sidebar「全局面板」流程，加载态断言降为 WARN，
+#        真实契约由 5b 源码层（VOzbGW 类 + aria-haspopup=dialog trigger）把守）
 #      - 布局: [class*="sidebarCol"]、[class*="_frame"]、[class*="_centerCol"]、[class*="_rightbarCol"]、[data-slot="sidebar"]（dsh-client-ui-layout 插件）
 #      - 主题: body[data-ds-dark-theme] + --dsw-alias-* token 体系（dsh-client-ui-theme 插件）
 #      - 侧栏 0 宽裁剪依赖 modal 渲染在 sidebarCol 子树内（display:none 会藏掉设置 modal）
@@ -207,7 +209,7 @@ process.exit(0);
         if ($snap.btnOpenSidebar + $snap.btnCollapseSidebar -gt 0) { Pass "侧边栏切换契约: 打开/收起按钮任一存在 (open=$($snap.btnOpenSidebar) collapse=$($snap.btnCollapseSidebar))" }
         else { Fail "侧边栏切换断裂: 无 aria-label 含'打开/收起侧边栏'的按钮 — 桥接 ensureExpanded 失效，rail 态下会话列表可能读不到" }
         if ($snap.btnSettings -gt 0) { Pass "设置按钮契约: aria-label 含'设置'" }
-        else { Fail "设置按钮断裂: aria-label 文案变了 — 壳的原生设置按钮失效" }
+        else { Warn "设置入口未常挂加载态 DOM（内核 0.2.2-rc.5 起移入'全局面板'流程）；settings-general 插件 trigger locale 仍是'设置'，真实契约以 5b 源码层为准（壳两侧均不刮 DOM，无实际影响）" }
 
         # 设置 modal 契约（VOzbGW 类是 modal 生命周期标记）
         if ($snap.vozbOverlay -ge 0 -and $snap.vozbClose -ge 0) { Info "VOzbGW 类存在性: overlay=$($snap.vozbOverlay) close=$($snap.vozbClose)（overlay 隐藏态为 0 正常；打开态需 >0，此处仅静态存在性检查在源码层完成）" }
